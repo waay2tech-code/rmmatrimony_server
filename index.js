@@ -99,8 +99,12 @@ app.use((req, res, next) => {
 });
 
 // Other Middleware (order matters - CORS first)
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// Body limits. multipart/form-data (photo uploads) is parsed by multer, not
+// here, so these two only bound JSON/urlencoded bodies - but both are raised
+// to 20mb to comfortably exceed the 10MB multer cap, otherwise a large JSON
+// body would be rejected with 413 before reaching any route.
+app.use(express.json({ limit: '20mb' }));
+app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 app.use(cookieParser());
 
 // Static file serving
@@ -133,12 +137,20 @@ app.use('/api/memberid', memberIdRoutes);
 // through to Express's built-in handler, which replies 500 *without* CORS
 // headers, so the browser reports the misleading
 // "No 'Access-Control-Allow-Origin' header is present" instead of the
-// real cause (e.g. a non-image file or a file over the 5 MB limit).
+// real cause (e.g. a non-image file or a file over the 10 MB limit).
+//
+// Also normalises 413 "entity too large" into a JSON body with CORS headers.
+// body-parser raises this for oversized JSON/urlencoded bodies.
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
 
   const isMulter =
     err && (err.name === 'MulterError' || /multer|file size|invalid file type/i.test(err.message || ''));
+
+  // 413 = body-parser's entity-too-large. Keep the status (it is accurate) but
+  // route the message to a field the client can display.
+  const tooLarge =
+    err?.status === 413 || err?.statusCode === 413 || err?.type === 'entity.too.large';
 
   const status = err?.status || err?.statusCode || (isMulter ? 400 : 500);
 
@@ -155,7 +167,9 @@ app.use((err, req, res, next) => {
 
   res.status(status).json({
     success: false,
-    message: err?.message || 'Internal server error',
+    message: tooLarge
+      ? 'Request body too large. Maximum upload size is 10MB.'
+      : err?.message || 'Internal server error',
   });
 });
 

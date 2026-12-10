@@ -20,10 +20,18 @@ const fileFilter = (req, file, cb) => {
   }
 };
 
+// Max image size accepted: 10MB.
+// Kept below the 20mb express body limit and nginx client_max_body_size so
+// this layer - not the proxy - is the one that rejects oversized uploads, which
+// keeps the rejection inside Express where our error handler can attach CORS
+// headers. A 413 raised by nginx arrives header-less and surfaces in the
+// browser as a bogus CORS error.
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
 const upload = multer({ 
   storage,
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB limit
+    fileSize: MAX_IMAGE_BYTES,
   },
   fileFilter
 });
