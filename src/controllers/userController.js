@@ -72,7 +72,10 @@ const searchProfiles = async (req, res) => {
     if (!currentUser) return res.status(404).json({ message: "User not found" });
 
     const enforcedGender = genderFilter(oppositeGender(currentUser.gender));
-    if (enforcedGender) query.gender = enforcedGender;
+    // Strict: if the viewer's gender is unknown, return nothing rather than
+    // leaking profiles of both genders (matches getAllUsers/getRecommendations).
+    if (!enforcedGender) return res.status(200).json([]);
+    query.gender = enforcedGender;
 
     console.log("🔍 Search filters received:", { age, location, religion, caste, enforcedGender: oppositeGender(currentUser.gender) });
 
