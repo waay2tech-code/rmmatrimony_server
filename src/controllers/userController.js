@@ -5,6 +5,33 @@ const path = require("path");
 const Notification = require("../models/Notification");
 const fs = require('fs');
 const { ensureMemberID } = require('../utils/memberIdGenerator');
+
+// --- Opposite-gender helpers ---------------------------------------------
+// Stored gender values are not enforced by the schema, so they may be
+// "Male"/"Female" or "male"/"female". Everything below normalises first and
+// matches case-insensitively.
+const normalizeGender = (g) => {
+  const v = (g || '').toString().trim().toLowerCase();
+  if (v === 'male') return 'Male';
+  if (v === 'female') return 'Female';
+  return '';
+};
+
+const oppositeGender = (g) => {
+  const n = normalizeGender(g);
+  if (n === 'Male') return 'Female';
+  if (n === 'Female') return 'Male';
+  return '';
+};
+
+// Case-insensitive exact-match filter for a gender value. Returns undefined
+// when the value is not a recognised gender so callers can skip the clause.
+const genderFilter = (g) => {
+  const n = normalizeGender(g);
+  if (!n) return undefined;
+  return { $regex: new RegExp(`^${n}$`, 'i') };
+};
+
 //const path = require('path');
 //const { io, connectedUsers } = require('../server'); // import your socket instance & map
 // ✅ GET /api/user/matches
@@ -13,10 +40,16 @@ const getMatches = async (req, res) => {
     const currentUser = await User.findById(req.userId);
     if (!currentUser) return res.status(404).json({ message: "User not found" });
 
+    // Mutual matches are also locked to the opposite gender so legacy or
+    // tampered likes cannot surface a same-gender match.
+    const enforcedGender = genderFilter(oppositeGender(currentUser.gender));
+    if (!enforcedGender) return res.status(200).json([]);
+
     // Newest registrations first (createdAt descending).
     const mutualMatches = await User.find({
       _id: { $in: currentUser.likes },
       likes: req.userId,
+      gender: enforcedGender,
       userType: 'user' // Exclude admin users from matches
     }).sort({ createdAt: -1 });
 
@@ -29,10 +62,19 @@ const getMatches = async (req, res) => {
 // ✅ GET /api/user/search
 const searchProfiles = async (req, res) => {
   try {
-    const { age, location, religion, caste, gender } = req.query;
+    const { age, location, religion, caste } = req.query;
+    // NOTE: `gender` from the query string is deliberately ignored. Results
+    // are locked to the opposite of the logged-in user's gender below, so a
+    // tampered query param cannot surface same-gender profiles.
     let query = { userType: 'user' }; // Exclude admin users from search
 
-    console.log("🔍 Search filters received:", { age, location, religion, caste, gender });
+    const currentUser = await User.findById(req.userId);
+    if (!currentUser) return res.status(404).json({ message: "User not found" });
+
+    const enforcedGender = genderFilter(oppositeGender(currentUser.gender));
+    if (enforcedGender) query.gender = enforcedGender;
+
+    console.log("🔍 Search filters received:", { age, location, religion, caste, enforcedGender: oppositeGender(currentUser.gender) });
 
     if (age) {
       query.age = { $lte: Number(age) };
@@ -50,17 +92,10 @@ const searchProfiles = async (req, res) => {
       query.caste = caste;
       console.log("Applied caste filter:", query.caste);
     }
-    if (gender) {
-      // Case-insensitive match for gender
-      query.gender = { $regex: new RegExp(`^${gender}$`, 'i') };
-      console.log("Applied gender filter (case-insensitive):", query.gender);
-    }
 
     console.log("📊 Final MongoDB query:", JSON.stringify(query, null, 2));
 
     const profiles = await User.find(query).select("-password").sort({ createdAt: -1 });
-    const currentUser = await User.findById(req.userId);
-    if (!currentUser) return res.status(404).json({ message: "User not found" });
 
     console.log("👥 Found", profiles.length, "profiles");
 
@@ -471,18 +506,36 @@ const getAllUsers = async (req, res) => {
     const { age, location, religion, caste, gender } = req.query;
 
     const currentUserId = req.userId; // from authMiddleware
-    //const currentUserId="688497d8ab49d4cd01ae5d82";
+    const currentUser = currentUserId ? await User.findById(currentUserId) : null;
+    const isAdmin = !!currentUser && currentUser.userType === 'admin';
 
     const filter = {
-      _id: { $ne: currentUserId }, // ❗Exclude current user
       isActive: true,              // ✅ Optional: Only active users
       userType: 'user'             // ✅ Exclude admin users
     };
+    if (currentUserId) filter._id = { $ne: currentUserId }; // ❗Exclude current user
+
     if (age) filter.age = Number(age);
     if (location) filter.location = { $regex: location, $options: "i" };
     if (religion) filter.religion = { $regex: religion, $options: "i" };
     if (caste) filter.caste = { $regex: caste, $options: "i" };
-    if (gender) filter.gender = { $regex: new RegExp('^' + gender + '$', 'i') };
+
+    // Gender restriction:
+    //  - Admin panel: honour an explicit gender filter (or show all) - admins
+    //    need the full member list.
+    //  - Everyone else: results are locked to the opposite of the logged-in
+    //    user's gender. Any `gender` query param is ignored so it cannot be
+    //    tampered with via URL/state.
+    if (isAdmin) {
+      const adminGenderFilter = genderFilter(gender);
+      if (adminGenderFilter) filter.gender = adminGenderFilter;
+    } else {
+      const enforcedGender = genderFilter(oppositeGender(currentUser?.gender));
+      // Strict: if we cannot determine the opposite gender, return nothing
+      // rather than leaking same-gender (or unfiltered) results.
+      if (!enforcedGender) return res.status(200).json([]);
+      filter.gender = enforcedGender;
+    }
 
     // Include all necessary fields for admin panel
     // Sort newest registrations first (createdAt descending)
@@ -617,9 +670,15 @@ const getRecommendations = async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
+    // Lock recommendations to the opposite gender (case-insensitive) so a
+    // male member never sees male profiles and vice versa. If the current
+    // user's gender is unknown we return nothing rather than leaking results.
+    const enforcedGender = genderFilter(oppositeGender(currentUser.gender));
+    if (!enforcedGender) return res.status(200).json({ recommendations: [] });
+
     const users = await User.find({
       _id: { $ne: currentUser._id },
-      gender: { $ne: currentUser.gender },
+      gender: enforcedGender,
       userType: 'user' // Exclude admin users from recommendations
     });
 

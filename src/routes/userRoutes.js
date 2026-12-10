@@ -26,7 +26,7 @@ router.get("/me",authMiddleware, getUserProfile);
 router.get("/profile/:id",authMiddleware, getUserProfileById);
 // Get user gallery by ID
 router.get("/gallery/:id", authMiddleware, getUserGallery);
-router.get("/allusers", getAllUsers);
+router.get("/allusers", authMiddleware, getAllUsers);
 // Get admin users
 router.get("/adminusers", getAllAdminUsers);
 // Admin dashboard analytics (admins only, read-only)
